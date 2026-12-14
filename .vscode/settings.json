@@ -1,6 +1,6 @@
 {
   "liveServer.settings.root": "/output",
-  "liveServer.settings.port": 5573,
+  "liveServer.settings.port": 5588,
   "liveServer.settings.donotShowInfoMsg": true,
   "liveServer.settings.ignoreFiles": [
     "**/*.typ"

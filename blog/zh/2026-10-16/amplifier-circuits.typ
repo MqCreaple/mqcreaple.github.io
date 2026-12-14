@@ -5,7 +5,6 @@
 
 #import "../../template.typ": article, diagram, nonumber, theorem, definition, shadertoy-figure, cetz-canvas
 #import "@preview/cetz:0.5.2"
-#import "@preview/zap:0.6.0"
 #import "@preview/fletcher:0.5.8": edge, node, shapes
 
 #show: article.with(
