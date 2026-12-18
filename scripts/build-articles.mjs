@@ -1,11 +1,14 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -15,8 +18,13 @@ const root = process.cwd();
 const blogDir = path.join(root, 'blog');
 const generatedDir = path.join(root, 'src', 'generated');
 const articlesDir = path.join(generatedDir, 'articles');
-const pdfDir = path.join(root, 'node_modules', '.cache', 'pdfs');
-const tmpDir = path.join(root, 'node_modules', '.cache', 'articles');
+const cacheDir = path.join(root, 'node_modules', '.cache');
+const pdfDir = path.join(cacheDir, 'pdfs');
+const tmpDir = path.join(cacheDir, 'articles');
+const snapshotDir = path.join(cacheDir, 'sources');
+const manifestPath = path.join(snapshotDir, 'blog', 'folders.json');
+const legacyManifestPath = path.join(tmpDir, 'folders.json');
+const incremental = !process.argv.includes('--no-incremental');
 const assetDir = path.join(root, 'asset');
 const pagesDir = path.join(root, 'src', 'pages');
 const appDir = path.join(root, 'app');
@@ -37,13 +45,13 @@ function hasTypst() {
   }
 }
 
-function findTypFiles(dir, out = []) {
+function findSourceFiles(dir, includeBibliographies = false, out = []) {
   if (!existsSync(dir)) return out;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      findTypFiles(full, out);
-    } else if (entry.name.endsWith('.typ')) {
+      findSourceFiles(full, includeBibliographies, out);
+    } else if (entry.name.endsWith('.typ') || (includeBibliographies && /\.bib$/i.test(entry.name))) {
       out.push(full);
     }
   }
@@ -246,23 +254,85 @@ if (!hasTypst()) {
   process.exit(1);
 }
 
-const files = findTypFiles(blogDir);
-if (files.length === 0) {
-  console.log('No .typ articles found under blog/; nothing to build.');
-  process.exit(0);
+if (!existsSync(blogDir)) throw new Error('Missing blog/ directory.');
+const oldSnapshots = path.join(tmpDir, 'sources');
+if (!existsSync(snapshotDir) && existsSync(oldSnapshots)) {
+  renameSync(oldSnapshots, snapshotDir);
+}
+const files = findSourceFiles(blogDir);
+const sources = new Map();
+
+function loadSource(file) {
+  if (sources.has(file)) return sources.get(file);
+  const snapshot = path.join(snapshotDir, path.relative(root, file));
+  const bytes = readFileSync(file);
+  const text = file.endsWith('.typ') ? bytes.toString('utf8') : '';
+  const changed = !incremental || !existsSync(snapshot) || !bytes.equals(readFileSync(snapshot));
+  const dependencies = [];
+  for (const [, specifier] of text.matchAll(/\b(?:import|include)\s+"([^"]+\.typ)"/g)) {
+    const target = specifier.startsWith('/')
+      ? path.resolve(root, specifier.slice(1))
+      : path.resolve(path.dirname(file), specifier);
+    if (target.startsWith(root + path.sep)) dependencies.push(target);
+  }
+  const source = { snapshot, bytes, text, changed, dependencies };
+  sources.set(file, source);
+  return source;
+}
+
+function needsCompile(file, seen = new Set()) {
+  if (seen.has(file)) return false;
+  seen.add(file);
+  if (!existsSync(file)) return true;
+  const source = loadSource(file);
+  // Visit every dependency so a cold build snapshots shared templates too.
+  let changed = source.changed;
+  for (const dependency of source.dependencies) {
+    if (needsCompile(dependency, seen)) changed = true;
+  }
+  return changed;
+}
+
+const previousManifest = existsSync(manifestPath) ? manifestPath : legacyManifestPath;
+const previousFolders = incremental && existsSync(previousManifest)
+  ? JSON.parse(readFileSync(previousManifest, 'utf8'))
+  : {};
+const folders = Object.create(null);
+const changedFolders = new Set();
+
+function folderChanged(lang, date) {
+  const dates = folders[lang] ??= Object.create(null);
+  const dir = path.join(blogDir, lang, date);
+  if (dates[date]) return changedFolders.has(dir);
+
+  const summaries = new Map();
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(dir, entry.name);
+    if (entry.name.endsWith('.typ') || /\.bib$/i.test(entry.name)) {
+      // Record membership here, but compare the existing raw snapshots only once.
+      summaries.set(entry.name, path.extname(entry.name).slice(1));
+      if (loadSource(file).changed) changedFolders.add(dir);
+    } else {
+      const { size, mtimeNs, ctimeNs } = statSync(file, { bigint: true });
+      const summary = size <= 512n * 1024n
+        ? createHash('sha256').update(readFileSync(file)).digest('hex')
+        : `${size}:${mtimeNs}:${ctimeNs}`;
+      summaries.set(entry.name, summary);
+    }
+  }
+  dates[date] = Object.fromEntries(summaries);
+  // Accept the old flat path keys during migration.
+  const previous = previousFolders[lang]?.[date] ?? previousFolders[path.join(lang, date)];
+  if (!isDeepStrictEqual(dates[date], previous)) {
+    changedFolders.add(dir);
+  }
+  return changedFolders.has(dir);
 }
 
 mkdirSync(articlesDir, { recursive: true });
 mkdirSync(pdfDir, { recursive: true });
 mkdirSync(tmpDir, { recursive: true });
-
-for (const file of readdirSync(articlesDir)) {
-  if (file.endsWith('.html')) rmSync(path.join(articlesDir, file), { force: true });
-}
-
-for (const file of readdirSync(pdfDir)) {
-  if (file.endsWith('.pdf')) rmSync(path.join(pdfDir, file), { force: true });
-}
 
 const tasks = [];
 for (const file of files) {
@@ -275,13 +345,18 @@ for (const file of files) {
   const [lang, date, nameFile] = parts;
   const name = nameFile.replace(/\.typ$/i, '');
   const id = `${lang}-${date}-${name}`;
+  const resourcesChanged = folderChanged(lang, date);
   tasks.push({
     file,
     id,
     lang,
     date,
     name,
-    meta: parseMetadata(readFileSync(file, 'utf-8')),
+    meta: parseMetadata(loadSource(file).text),
+    rebuild: needsCompile(file)
+      || resourcesChanged
+      || !existsSync(path.join(articlesDir, `${id}.html`))
+      || !existsSync(path.join(pdfDir, `${id}.pdf`)),
   });
 }
 
@@ -290,7 +365,12 @@ const concurrency = Math.max(
   os.availableParallelism ? os.availableParallelism() : os.cpus().length,
 );
 
-const compiles = tasks.flatMap((task) => [
+const pending = tasks.filter((task) => task.rebuild);
+// A failed or interrupted compile may leave a partially updated output pair.
+for (const task of pending) {
+  rmSync(sources.get(task.file).snapshot, { force: true });
+}
+const compiles = pending.flatMap((task) => [
   {
     task,
     out: path.join(tmpDir, `${task.id}.html`),
@@ -308,8 +388,10 @@ await mapLimit(compiles, concurrency, ({ task, out, args }) => compile(task.file
 const entries = [];
 for (const task of tasks) {
   const title = task.meta.title || task.name.replace(/-/g, ' ');
-  const fragment = extractFragment(readFileSync(path.join(tmpDir, `${task.id}.html`), 'utf-8'));
-  writeFileSync(path.join(articlesDir, `${task.id}.html`), fragment, 'utf-8');
+  if (task.rebuild) {
+    const fragment = extractFragment(readFileSync(path.join(tmpDir, `${task.id}.html`), 'utf-8'));
+    writeFileSync(path.join(articlesDir, `${task.id}.html`), fragment, 'utf-8');
+  }
   entries.push({
     id: task.id,
     lang: task.lang,
@@ -326,7 +408,29 @@ for (const task of tasks) {
 
 entries.sort((a, b) => b.date.localeCompare(a.date) || a.lang.localeCompare(b.lang));
 writeFileSync(path.join(generatedDir, 'index.json'), JSON.stringify(entries, null, 2), 'utf-8');
-console.log(`Built ${entries.length} article(s).`);
+const ids = new Set(tasks.map((task) => task.id));
+for (const [dir, ext] of [[articlesDir, '.html'], [pdfDir, '.pdf'], [tmpDir, '.html']]) {
+  for (const file of readdirSync(dir)) {
+    if (file.endsWith(ext) && !ids.has(path.basename(file, ext))) {
+      rmSync(path.join(dir, file));
+    }
+  }
+}
+const snapshots = new Set([...sources.values()].map((source) => source.snapshot));
+for (const file of findSourceFiles(snapshotDir, true)) {
+  if (!snapshots.has(file)) rmSync(file);
+}
+for (const { snapshot, bytes, changed } of sources.values()) {
+  if (changed || !existsSync(snapshot)) {
+    mkdirSync(path.dirname(snapshot), { recursive: true });
+    writeFileSync(snapshot, bytes);
+  }
+}
+mkdirSync(path.dirname(manifestPath), { recursive: true });
+writeFileSync(`${manifestPath}.tmp`, JSON.stringify(folders, null, 2));
+renameSync(`${manifestPath}.tmp`, manifestPath);
+rmSync(legacyManifestPath, { force: true });
+console.log(`Built ${pending.length} article(s), reused ${tasks.length - pending.length}.`);
 
 try {
   validateLocalLinks(tasks, entries);

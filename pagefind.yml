@@ -1,6 +1,7 @@
 # Pagefind search index configuration.
-# The site directory is also passed on the CLI; keeping it here documents it.
-site: output
+# Index the HTML-only mirror and publish only the search bundle.
+site: node_modules/.cache/pagefind/site
+output_path: output/pagefind
 exclude_selectors:
   - ".post-list"
   - ".quote-panel"
