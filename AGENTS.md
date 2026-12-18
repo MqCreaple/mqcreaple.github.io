@@ -115,6 +115,10 @@ For symbol lookup, see item 6.4 of `.agents/typst-syntax-quick-guide.md`,
 which points to `.agents/typst-char-map.json` and
 `.agents/typst-symbol-shorthand.json`.
 
+## Markdown formatting
+
+Write each Markdown paragraph and each list item on a single source line. Preserve blank lines between paragraphs, intentional line breaks, nested lists, and code block formatting.
+
 ## Text style and citation rules
 
 1. When writing Chinese, there shall be no space between characters and characters or characters and punctuations. Wrong: `重要信息在段落中需要 *加粗* 或者使用 _斜体_ 。` Correct: `重要信息在段落中需要*加粗*或者使用_斜体_。`
